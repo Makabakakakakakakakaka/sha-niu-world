@@ -1,0 +1,8 @@
+{
+  "description": "傻妞的世界：一个可互动的 3D 小世界，用户可以布置房间、拖拽人物并与傻妞一起生活。",
+  "entry": "client/dist/index.html",
+  "name": "傻妞的世界",
+  "platformVersion": 33,
+  "runtime": "typescript",
+  "slug": "da-fei-yu-de-xiao-shi-jie"
+}

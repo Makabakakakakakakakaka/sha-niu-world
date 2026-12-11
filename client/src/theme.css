@@ -1,0 +1,71 @@
+@import url('https://fonts.googleapis.com/css2?family=ZCOOL+KuaiLe&display=swap');
+@import "tailwindcss";
+@import "tailwindcss-safe-area";
+
+@theme {
+  --text-xs: 12px;
+  --text-xs--line-height: 16px;
+  --text-sm: 14px;
+  --text-sm--line-height: 20px;
+  --text-base: 16px;
+  --text-base--line-height: 24px;
+  --text-lg: 18px;
+  --text-lg--line-height: 28px;
+  --text-xl: 20px;
+  --text-xl--line-height: 28px;
+  --text-2xl: 24px;
+  --text-2xl--line-height: 32px;
+  --font-display: "ZCOOL KuaiLe", "PingFang SC", "Microsoft YaHei", sans-serif;
+}
+
+:root {
+  /* The page is the diorama's void: deep navy-charcoal in both schemes,
+     matching the original game's black backdrop. */
+  color-scheme: dark;
+  --bg: #10131f;
+  --surface: #141a2e;
+  --text: #f3e7d3;
+  --dim: #8b93ad;
+  --border: rgba(255, 255, 255, 0.1);
+  --accent: #3a6fd8;
+  --on-accent: #ffffff;
+  --radius: 12px;
+  --space-surface: var(--surface);
+  --space-surface-alt: var(--surface);
+  --space-muted: var(--dim);
+  --space-border: var(--border);
+  --space-accent: var(--accent);
+}
+
+/* Phone tap targets: at least 32px tall. */
+@layer base {
+  button, [role="button"], select, summary, input:not([type="checkbox"], [type="radio"]) {
+    min-height: 2rem;
+  }
+}
+
+/* Speech bubble entrance */
+@keyframes bubble-pop {
+  0% { opacity: 0; transform: translateX(-50%) translateY(6px) scale(0.92); }
+  100% { opacity: 1; transform: translateX(-50%) translateY(0) scale(1); }
+}
+.bubble-pop {
+  animation: bubble-pop 0.22s ease-out;
+}
+
+/* Practice damage numbers drift up and fade */
+@keyframes dmg-float {
+  0% { opacity: 0; transform: translateY(8px) scale(0.8); }
+  18% { opacity: 1; transform: translateY(0) scale(1.1); }
+  30% { transform: translateY(-4px) scale(1); }
+  100% { opacity: 0; transform: translateY(-46px) scale(0.98); }
+}
+.dmg-float {
+  animation: dmg-float 0.85s ease-out forwards;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .bubble-pop, .dmg-float {
+    animation-duration: 0.01s;
+  }
+}

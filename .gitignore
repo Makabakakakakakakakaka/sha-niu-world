@@ -1,0 +1,19 @@
+# 依赖与构建产物
+node_modules/
+client/dist/
+client/dist-cvm/
+.space-build/
+.space-build-cvm/
+*.tsbuildinfo
+
+# 用户存档与运行时数据（不进源码仓库）
+app.db
+app.db-shm
+app.db-wal
+
+# 内部记录
+.harness/
+audits/
+DATA-PLAN*.md
+*.muse-github-snapshot-sync.json
+*.muse-github-snapshot-sync.json.tmp-*
