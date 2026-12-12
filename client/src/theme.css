@@ -19,15 +19,15 @@
 }
 
 :root {
-  /* The page is the diorama's void: deep navy-charcoal in both schemes,
-     matching the original game's black backdrop. */
+  /* The page is the diorama's backdrop: warm charcoal in both schemes,
+     like a photographed miniature on a studio sweep. */
   color-scheme: dark;
-  --bg: #10131f;
-  --surface: #141a2e;
+  --bg: #171410;
+  --surface: #221e19;
   --text: #f3e7d3;
-  --dim: #8b93ad;
+  --dim: #9a958c;
   --border: rgba(255, 255, 255, 0.1);
-  --accent: #3a6fd8;
+  --accent: #4a6fa5;
   --on-accent: #ffffff;
   --radius: 12px;
   --space-surface: var(--surface);

@@ -38,8 +38,20 @@ export interface AnimatedRig {
   play(name: string, fade?: number): void;
   /** Freeze/unfreeze the mixer (used for the sleeping pose). */
   setFrozen(frozen: boolean): void;
+  /** Playback speed of the current clip (1 = authored speed). */
+  setTimeScale(scale: number): void;
   update(dt: number): void;
   has(name: string): boolean;
+}
+
+/** The scene carries a faint room environment for believable ambient
+    light; imported models default to full env response, which washes
+    them out, so pull them back to match the procedural cast. */
+function tuneEnv(mesh: THREE.Mesh): void {
+  const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+  for (const m of mats) {
+    if (m instanceof THREE.MeshStandardMaterial) m.envMapIntensity = 0.5;
+  }
 }
 
 const loader = new GLTFLoader();
@@ -67,6 +79,7 @@ async function loadAnimated(url: string, targetHeight: number): Promise<Animated
       o.castShadow = true;
       o.receiveShadow = true;
       o.frustumCulled = false;
+      tuneEnv(o);
     }
   });
   const group = normalizeHeight(scene, targetHeight);
@@ -92,6 +105,9 @@ async function loadAnimated(url: string, targetHeight: number): Promise<Animated
     },
     setFrozen(f) {
       frozen = f;
+    },
+    setTimeScale(scale) {
+      if (current) current.timeScale = scale;
     },
     update(dt) {
       if (!frozen) mixer.update(dt);
@@ -192,6 +208,7 @@ function normalizeFurniture(obj: THREE.Object3D, def: PfDef): THREE.Group {
     if (o instanceof THREE.Mesh) {
       o.castShadow = true;
       o.receiveShadow = true;
+      tuneEnv(o);
     }
   });
   wrap.add(obj);
