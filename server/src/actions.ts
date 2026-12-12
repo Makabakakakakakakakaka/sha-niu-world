@@ -20,12 +20,15 @@ PET_CARE_THRESHOLD,
 CAT_CARE_THRESHOLD,
 CAT_FEED_SATIETY,
 PET_NAMES,
+WINTER_EVENTS,
+WINTER_EVENT_COOLDOWN_MS,
 FEEDER_PORTION_SATIETY,
 FEEDER_PORTION_STOCK,
 FEEDER_THRESHOLD,
 applyElapsed,
 awardPetExp,
 defaultWorld,
+diaryLine,
 effectivePresence,
 normalizeWorld,
 type PresenceMode,
@@ -87,6 +90,7 @@ const autonomySchema = z.object({
   lastManualPetFeedAt: z.number().nullable(),
   lastPetPatAt: z.number().nullable(),
   lastPetAccompanyExpAt: z.number().nullable(),
+  lastWinterEventAt: z.number().nullable(),
 });
 
 const feederSchema = z.object({
@@ -136,7 +140,7 @@ const worldResponse = z.object({
   autonomy: autonomySchema,
   character: characterSchema,
   devices: z.record(z.string(), z.boolean()),
-  settings: z.object({ christmasDecor: z.boolean() }),
+  settings: z.object({ christmasDecor: z.boolean(), winterTheme: z.boolean() }),
   notes: z.array(noteSchema),
   outfit: z.enum(["daily", "christmas", "pajama", "swim"]),
   feeder: feederSchema,
@@ -235,7 +239,7 @@ async function toResponse(ctx: Ctx, world: WorldData): Promise<WorldResponse> {
     autonomy: world.autonomy,
     character: world.character,
     devices: world.devices ?? {},
-    settings: world.settings ?? { christmasDecor: true },
+    settings: world.settings ?? { christmasDecor: true, winterTheme: false },
     notes: world.notes ?? [],
     outfit: world.outfit ?? "daily",
     feeder: world.feeder,
@@ -323,7 +327,7 @@ export const Actions = {
       const now = Date.now();
       const world = await loadCaughtUp(ctx, now);
       const changed = world.settings.christmasDecor !== args.enabled;
-      world.settings = { christmasDecor: args.enabled };
+      world.settings = { ...world.settings, christmasDecor: args.enabled };
       world.stats.updatedAt = now;
       await saveWorld(
         ctx,
@@ -336,6 +340,72 @@ export const Actions = {
       );
       ctx.invalidateQueries();
       return { ok: true, world: await toResponse(ctx, world) };
+    },
+  }),
+
+  setWinterTheme: defineAction({
+    description:
+      "Turns the winter theme (winter-night warm lighting, star-pattern snowfall and frost, small festive star lanterns and candles in all four rooms) on or off. Purely visual: layouts, stats, pet and diary history are untouched, and turning it off restores the exact previous look. Defaults to off; writes one diary line when it actually changes.",
+    request: z.object({ enabled: z.boolean() }),
+    response: okWorldResponse,
+    handler: async (ctx, args): Promise<z.infer<typeof okWorldResponse>> => {
+      const now = Date.now();
+      const world = await loadCaughtUp(ctx, now);
+      const changed = world.settings.winterTheme !== args.enabled;
+      world.settings = { ...world.settings, winterTheme: args.enabled };
+      world.stats.updatedAt = now;
+      await saveWorld(
+        ctx,
+        world,
+        changed
+          ? args.enabled
+            ? "冬夜布置好啦：暖灯亮起来，窗上结了星纹霜花，院子里的雪一闪一闪地落。"
+            : "傻妞把冬日布置收了起来，家里恢复平日的样子。"
+          : undefined,
+      );
+      ctx.invalidateQueries();
+      return { ok: true, world: await toResponse(ctx, world) };
+    },
+  }),
+
+  recordWinterEvent: defineAction({
+    description:
+      "Records one small seasonal moment the scene noticed while the winter theme is on (petSnowPlay: the pet romping in the yard snow; snowWatch: 傻妞 pausing at the window to watch the snowfall). Applies tiny mood/pet effects and a diary line, at most once per cooldown; recorded=false when the theme is off, the pet is absent, or the cooldown has not elapsed.",
+    request: z.object({
+      kind: z.enum(["petSnowPlay", "snowWatch"]),
+    }),
+    response: recordedWorldResponse,
+    handler: async (ctx, args): Promise<z.infer<typeof recordedWorldResponse>> => {
+      const now = Date.now();
+      const world = await loadCaughtUp(ctx, now);
+      if (!world.settings.winterTheme) {
+        return { ok: true, recorded: false, world: await toResponse(ctx, world) };
+      }
+      if (args.kind === "petSnowPlay" && !world.pet.kind) {
+        return { ok: true, recorded: false, world: await toResponse(ctx, world) };
+      }
+      const last = world.autonomy.lastWinterEventAt;
+      if (last != null && now - last < WINTER_EVENT_COOLDOWN_MS) {
+        return { ok: true, recorded: false, world: await toResponse(ctx, world) };
+      }
+      const def = WINTER_EVENTS[args.kind];
+      const s = world.stats;
+      const clamp100 = (v: number) => Math.min(100, Math.max(0, v));
+      s.mood = clamp100(s.mood + def.mood);
+      s.energy = clamp100(s.energy + def.energy);
+      let milestone: string | null = null;
+      if (world.pet.kind && def.petBond) {
+        world.pet.bond = clamp100(world.pet.bond + def.petBond);
+      }
+      if (world.pet.kind && def.petExp) {
+        milestone = awardPetExp(world, def.petExp, now).milestone;
+      }
+      world.autonomy.lastWinterEventAt = now;
+      s.updatedAt = now;
+      const line = diaryLine(def.diary).replaceAll("{pet}", world.pet.name || "宠物");
+      await saveWorld(ctx, world, [line, milestone]);
+      ctx.invalidateQueries();
+      return { ok: true, recorded: true, world: await toResponse(ctx, world) };
     },
   }),
 
@@ -413,7 +483,7 @@ export const Actions = {
           ? awardPetExp(world, 7, now, { care: true }).milestone
           : null;
       s.updatedAt = now;
-      await saveWorld(ctx, world, [def.diary, milestone]);
+      await saveWorld(ctx, world, [diaryLine(def.diary), milestone]);
       ctx.invalidateQueries();
       return { ok: true, recorded: true, world: await toResponse(ctx, world) };
     },
@@ -513,7 +583,7 @@ export const Actions = {
       s.bond = clamp100(s.bond + def.bond);
       world.autonomy.lastFurnitureAt = now;
       s.updatedAt = now;
-      await saveWorld(ctx, world, def.diary);
+      await saveWorld(ctx, world, diaryLine(def.diary));
       ctx.invalidateQueries();
       return { ok: true, recorded: true, world: await toResponse(ctx, world) };
     },

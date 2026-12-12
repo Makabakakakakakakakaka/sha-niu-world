@@ -12,10 +12,12 @@ import { EffectComposer } from "three/addons/postprocessing/EffectComposer.js";
 import { RenderPass } from "three/addons/postprocessing/RenderPass.js";
 import { UnrealBloomPass } from "three/addons/postprocessing/UnrealBloomPass.js";
 import { OutputPass } from "three/addons/postprocessing/OutputPass.js";
+import { ShaderPass } from "three/addons/postprocessing/ShaderPass.js";
 import { RoomEnvironment } from "three/addons/environments/RoomEnvironment.js";
 import {
 buildCharacter,
 buildChristmasDecor,
+buildWinterDecor,
 buildFurniture,
 buildHerScarf,
 buildNightCap,
@@ -29,6 +31,7 @@ buildFishPet,
 buildOrangeCat,
 type CharacterRig,
 type ChristmasDecor,
+type WinterDecor,
 type PetRig,
 type CatRig,
 type WhaleRig,
@@ -111,6 +114,9 @@ export interface SceneEvents {
   onSay(text: string): void;
   /** She just started an autonomous idle small task (record it server-side). */
   onIdleTask(task: IdleTaskId): void;
+  /** A small winter seasonal moment happened in-scene (pet romping in
+      the yard snow / her watching the snowfall); record it server-side. */
+  onWinterEvent(kind: "petSnowPlay" | "snowWatch"): void;
   /** She walked to her hungry pet and is feeding it herself. */
   onPetCare(): void;
   /** Kun tapped the pet: open its growth panel (and pat it). */
@@ -186,6 +192,10 @@ export interface SceneHandle {
   setLayout(room: RoomId, items: PlacedItem[]): void;
   /** Seasonal Christmas decorations in all three rooms (default on). */
   setChristmasDecor(on: boolean): void;
+  /** Winter theme: star-pattern snow, frost, warm star lanterns and
+      winter-night lighting in all four rooms (default off, purely
+      visual — no layout, collision or position changes). */
+  setWinterTheme(on: boolean): void;
   setEditor(on: boolean): void;
   /** Adds a piece at the nearest legal free spot; null when room is full. */
   addItem(type: string): PlacedItem | null;
@@ -251,6 +261,7 @@ interface RoomScene {
   root: THREE.Group;
   furniture: THREE.Group;
   christmas: ChristmasDecor;
+  winter: WinterDecor;
   skyMat: THREE.MeshStandardMaterial | null;
   glowMats: THREE.MeshStandardMaterial[];
   screenMats: THREE.MeshStandardMaterial[];
@@ -396,6 +407,30 @@ export function createScene(canvas: HTMLCanvasElement, events: SceneEvents): Sce
   composer.addPass(new RenderPass(scene, camera));
   composer.addPass(new UnrealBloomPass(new THREE.Vector2(1, 1), 0.1, 0.55, 1.15));
   composer.addPass(new OutputPass());
+  // a whisper of desaturation at the very end of the chain: real rooms
+  // photographed on a phone are never as saturated as a game render,
+  // and that last few percent of candy colour is an "AI look" tell
+  composer.addPass(new ShaderPass({
+    uniforms: { tDiffuse: { value: null }, uSaturation: { value: 0.9 } },
+    vertexShader: /* glsl */`
+      varying vec2 vUv;
+      void main() {
+        vUv = uv;
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+      }
+    `,
+    fragmentShader: /* glsl */`
+      uniform sampler2D tDiffuse;
+      uniform float uSaturation;
+      varying vec2 vUv;
+      void main() {
+        vec4 c = texture2D(tDiffuse, vUv);
+        float luma = dot(c.rgb, vec3(0.2126, 0.7152, 0.0722));
+        c.rgb = mix(vec3(luma), c.rgb, uSaturation);
+        gl_FragColor = c;
+      }
+    `,
+  }));
 
   const hemi = new THREE.HemisphereLight(0xf5efe4, 0x59504a, 0.65);
   scene.add(hemi);
@@ -423,6 +458,8 @@ export function createScene(canvas: HTMLCanvasElement, events: SceneEvents): Sce
     shell.group.add(furniture);
     const christmas = buildChristmasDecor(room);
     shell.group.add(christmas.group);
+    const winter = buildWinterDecor(room);
+    shell.group.add(winter.group);
     shell.group.visible = false;
     scene.add(shell.group);
     const glowMats: THREE.MeshStandardMaterial[] = [];
@@ -432,7 +469,7 @@ export function createScene(canvas: HTMLCanvasElement, events: SceneEvents): Sce
       if (o instanceof THREE.PointLight && o.userData.warmLight) warmLights.push(o);
     });
     rooms[room] = {
-      root: shell.group, furniture, christmas, skyMat: shell.skyMat, glowMats, screenMats, warmLights,
+      root: shell.group, furniture, christmas, winter, skyMat: shell.skyMat, glowMats, screenMats, warmLights,
       nightMats: [], poolMats: [],
     };
   }
@@ -627,6 +664,14 @@ export function createScene(canvas: HTMLCanvasElement, events: SceneEvents): Sce
   }
   scene.add(catBowl);
   let christmasOn = true;
+  // Winter theme (off until the saved world says otherwise): the decor
+  // groups show/hide with it, and winterMix eases the lighting toward
+  // the winter-night grade so toggling never pops.
+  let winterOn = false;
+  let winterMix = 0;
+  let petRompUntil = 0; // perfNow the pet's snow romp ends
+  let petRompNextAt = 0; // perfNow the pet may romp again
+  let winterWatchNextAt = 0; // perfNow she may next pause to watch the snow
   // outfit accessories ride the mover like the Santa hat
   const nightCap = buildNightCap();
   nightCap.position.set(0.12, 1.56, 0.03);
@@ -1110,6 +1155,10 @@ export function createScene(canvas: HTMLCanvasElement, events: SceneEvents): Sce
   let petPlayUntil = 0;
   let petPlayAt: THREE.Vector3 | null = null;
   let petPos = new THREE.Vector3(2.6, 0, 2.6);
+  let petDrag = false; // the user is carrying the pet with a held pointer
+  let petLiftY = 0; // how high the pet hovers while carried (animated)
+  let petHoldPos: THREE.Vector3 | null = null; // where the user put it down
+  let petHoldUntil = 0; // it stays near there until then (perfNow seconds)
   /* 大橘 state: its own little routine, independent of hers */
   type CatMode = "sleep" | "sit" | "groom" | "wander" | "follow" | "eat" | "stretch";
   let catRoom: RoomId = "living";
@@ -1124,6 +1173,9 @@ export function createScene(canvas: HTMLCanvasElement, events: SceneEvents): Sce
   let catSatiety = 78;
   let catSeeded = false;
   let catEatUntil = 0;
+  let catZoomUntil = 0; // the zoomies: a brief undignified sprint
+  let catDrag = false; // the user is carrying 大橘 with a held pointer
+  let catLiftY = 0; // how high 大橘 hovers while carried (animated)
   let catPurrUntil = 0;
   let catBlinkAt = 2;
   let lastCatCareAttempt = 0;
@@ -2133,6 +2185,9 @@ export function createScene(canvas: HTMLCanvasElement, events: SceneEvents): Sce
         : catRoom;
       const dest = new THREE.Vector3(-3.6 + Math.random() * 7.2, 0, -3.4 + Math.random() * 7.4);
       const free = resolveFreePoint(room, layouts[room], dest, CAT_RADIUS);
+      // now and then, for no reason anyone can see, the zoomies: the
+      // same amble, done at a flat-out sprint, dignity forgotten
+      if (Math.random() < 0.14) catZoomUntil = now + 2.5 + Math.random() * 2;
       catGoTo(room, new THREE.Vector3(free.x, 0, free.z), "wander", 40);
       return;
     }
@@ -2205,7 +2260,8 @@ export function createScene(canvas: HTMLCanvasElement, events: SceneEvents): Sce
       is doing — working, making, waiting or sleeping. */
   function startFeederTrip(manual = false) {
     const feeder = findFeeder();
-    if (!petKind || !feeder || petTrip) return false;
+    if (!petKind || !feeder || petTrip || petDrag) return false;
+    petHoldPos = null; // going to eat overrides staying where it was put
     lastFeederAttempt = perfNow();
     const name = petKind === "baize" ? "白泽" : "缸盆小鱼";
     events.onSay(manual ? `${name}，去喂食器吃点东西吧。` : `${name}饿啦，自己去喂食器开饭咯。`);
@@ -2478,7 +2534,17 @@ export function createScene(canvas: HTMLCanvasElement, events: SceneEvents): Sce
     }
     const fresh = candidates.filter((c) => c.task !== lastIdleTaskId);
     const pool = fresh.length ? fresh : candidates;
-    const pickTask = pool[Math.floor(Math.random() * pool.length)]!;
+    // her whims follow the time of day, the way a real routine does:
+    // tea in the morning, books and tea again in the evening, outdoors
+    // and plants in the afternoon — weighted, never guaranteed
+    const weight = (c: Candidate): number => {
+      if (currentHour >= 7 && currentHour < 10) return c.task === "tea" ? 3 : 1;
+      if (currentHour >= 13 && currentHour < 17) return c.task === "yard" || c.task === "water" ? 2 : 1;
+      if (currentHour >= 19 && currentHour < 23) return c.task === "read" || c.task === "tea" ? 2 : 1;
+      return 1;
+    };
+    const weighted = pool.flatMap((c) => Array.from({ length: weight(c) }, () => c));
+    const pickTask = weighted[Math.floor(Math.random() * weighted.length)]!;
     startActivity(
       newActivity({ kind: "idleTask", task: pickTask.task, face: pickTask.face, freezePet: !!pickTask.freezePet, freezeCat: !!pickTask.freezeCat }),
       pickTask.room,
@@ -2750,7 +2816,7 @@ export function createScene(canvas: HTMLCanvasElement, events: SceneEvents): Sce
     const feeder = findFeeder();
     const feederUsable = !!feeder && feederStock >= 5;
     if (
-      petKind && !petTrip && petSatiety < 42 && feederUsable &&
+      petKind && !petTrip && !petDrag && petSatiety < 42 && feederUsable &&
       now - lastFeederAttempt > 20
     ) {
       startFeederTrip();
@@ -2894,6 +2960,17 @@ export function createScene(canvas: HTMLCanvasElement, events: SceneEvents): Sce
     updateEditorVisuals();
     applyDeviceLighting();
     applyFeederVisuals();
+  }
+
+  /**
+   * Winter theme on/off. Unlike the Christmas overlay it touches no
+   * collision and moves nobody: the decor hangs, sits on sills or lies
+   * flat as walkable snow, and the lighting grade eases via winterMix.
+   * Turning it off therefore restores the rooms exactly as they were.
+   */
+  function setWinterTheme(on: boolean) {
+    winterOn = on;
+    for (const r of ROOMS) rooms[r].winter.group.visible = on;
   }
 
   /**
@@ -3096,6 +3173,11 @@ export function createScene(canvas: HTMLCanvasElement, events: SceneEvents): Sce
 
   const skyTintNight = new THREE.Color(0x3d4666);
   const skyTintDay = new THREE.Color(0xffffff);
+  // winter-night grade targets: cold blue moonlight outside, and the
+  // window views cool toward a snowy dusk blue
+  const winterSunTint = new THREE.Color(0.62, 0.7, 0.92);
+  const winterHemiTint = new THREE.Color(0xaebadd);
+  const winterSkyTint = new THREE.Color(0x8fa5cc);
 
   const LAMP_TYPES = new Set(["floorlamp", "desklamp", "nightlight", "nightstand"]);
   const LAMP_FX_Y: Record<string, number> = {
@@ -3165,27 +3247,92 @@ export function createScene(canvas: HTMLCanvasElement, events: SceneEvents): Sce
     }
   }
 
+  /* Weather: the daylight curve alone repeats identically every day,
+     which reads as a render loop. A slow weather layer drifts between
+     clear / bright cloud / cloud / overcast over tens of minutes,
+     easing the sun's strength down and greying its colour (overcast
+     light is desaturated, like the real thing); thin passing cloud
+     adds a faint slow breathing on top. Session-only — it is light,
+     not data, so nothing persists and nothing can break a save. */
+  const WEATHERS = [
+    { sun: 1.0, grey: 0.0, w: 4 }, // clear
+    { sun: 0.8, grey: 0.28, w: 3 }, // bright cloud
+    { sun: 0.58, grey: 0.55, w: 2 }, // cloudy
+    { sun: 0.4, grey: 0.82, w: 1 }, // overcast
+  ];
+  let weatherTarget = WEATHERS[0]!;
+  let weatherSun = 1;
+  let weatherGrey = 0;
+  let weatherNextAt = 0; // perfNow when the weather may change again
+
+  function pickWeather() {
+    const total = WEATHERS.reduce((s, w) => s + w.w, 0);
+    let roll = Math.random() * total;
+    for (const w of WEATHERS) {
+      roll -= w.w;
+      if (roll <= 0) {
+        weatherTarget = w;
+        return;
+      }
+    }
+  }
+
   function applyDaylight() {
     const hour = shanghaiHour();
     const t = (hour - 6) / 12;
     const daylight = t > 0 && t < 1 ? Math.sin(t * Math.PI) : 0;
     const night = 1 - Math.min(1, daylight * 1.5);
     nightFactor = night;
-    scene.backgroundIntensity = 0.62 + daylight * 0.5;
-    scene.environmentIntensity = 0.16 + daylight * 0.2;
-    hemi.intensity = 0.42 + daylight * 0.5;
-    sun.intensity = 0.5 + daylight * 1.15;
+    // weather eases toward its target (applyDaylight runs ~1/s) and
+    // changes its mind every 12–35 minutes, never on a fixed beat
+    const nowS = perfNow();
+    if (nowS >= weatherNextAt) {
+      pickWeather();
+      weatherNextAt = nowS + 720 + Math.random() * 1380;
+    }
+    weatherSun = THREE.MathUtils.damp(weatherSun, weatherTarget.sun, 0.06, 1);
+    weatherGrey = THREE.MathUtils.damp(weatherGrey, weatherTarget.grey, 0.06, 1);
+    // thin cloud drifting past: ±6% on the sun, periods of minutes
+    const drift = 0.94 + 0.06 * Math.sin(nowS * 0.021) * Math.sin(nowS * 0.0073 + 1.7);
+    const sunMul = weatherSun * drift;
+    scene.backgroundIntensity = (0.62 + daylight * 0.5) * (0.78 + 0.22 * sunMul);
+    scene.environmentIntensity = 0.16 + daylight * 0.2 * (0.7 + 0.3 * sunMul);
+    hemi.intensity = (0.42 + daylight * 0.5) * (1 - weatherGrey * 0.12);
+    sun.intensity = (0.5 + daylight * 1.15) * sunMul;
     sun.color.setHSL(0.085, 0.38, 0.78 + daylight * 0.05);
+    // overcast light loses its colour: pull the sun toward neutral grey
+    sun.color.lerp(new THREE.Color(0.6, 0.62, 0.65), weatherGrey * 0.55);
     rim.intensity = 0.16 + night * 0.2;
+    /* Winter-night grade (only while the winter theme is on): the
+       world outside cools toward moonlit blue and the daylight reads
+       shorter and greyer, while every warm light inside burns a
+       little stronger — cold blue beyond the glass, amber within.
+       winterMix eases 0→1 over a couple of seconds so the change of
+       season arrives like dusk, not like a switch. */
+    const wm = winterMix;
+    hemi.color.set(0xf5efe4); // reset before the winter lerp, every pass
+    // warm sources follow "night, but cosier": winter lifts them even
+    // by day, and a touch higher after dark
+    const warmDrive = night + (1 - night) * wm * 0.6;
+    if (wm > 0.001) {
+      sun.intensity *= 1 - wm * (0.22 + night * 0.2);
+      sun.color.lerp(winterSunTint, wm * (0.3 + night * 0.5));
+      hemi.intensity *= 1 - wm * 0.16;
+      hemi.color.lerp(winterHemiTint, wm * 0.45);
+      scene.environmentIntensity *= 1 - wm * 0.22;
+      scene.backgroundIntensity *= 1 - wm * 0.12;
+      rim.intensity += wm * night * 0.12; // moonlight edge after dark
+    }
     for (const room of ROOMS) {
       const rs = rooms[room];
       if (rs.skyMat) {
         // the window is a painted view: tint it toward deep blue at night
         // instead of swapping its colours, and let it glow softly by day
         rs.skyMat.color.copy(skyTintNight).lerp(skyTintDay, daylight);
+        if (wm > 0.001) rs.skyMat.color.lerp(winterSkyTint, wm * 0.4);
         rs.skyMat.emissiveIntensity = 0.25 + daylight * 0.5;
       }
-      for (const m of rs.glowMats) m.emissiveIntensity = 0.16 + night * 0.95;
+      for (const m of rs.glowMats) m.emissiveIntensity = 0.16 + warmDrive * 0.95;
       for (const m of rs.screenMats) m.emissiveIntensity = 0.3 + night * 0.35;
       // stars / moon / living-room night window fade in only after dark
       for (const m of rs.nightMats) {
@@ -3194,7 +3341,7 @@ export function createScene(canvas: HTMLCanvasElement, events: SceneEvents): Sce
       // pool water keeps its daytime 0.25 and deepens into a blue shimmer
       for (const m of rs.poolMats) m.emissiveIntensity = 0.25 + night * 0.12;
       for (const l of rs.warmLights) {
-        l.intensity = night * (typeof l.userData.power === "number" ? l.userData.power : 16);
+        l.intensity = warmDrive * (typeof l.userData.power === "number" ? l.userData.power : 16) * (1 + wm * 0.25);
       }
     }
     // manual lamp/TV overrides win over the automatic glow above
@@ -3217,6 +3364,8 @@ export function createScene(canvas: HTMLCanvasElement, events: SceneEvents): Sce
       stateT += dt;
       daylightTimer += dt;
       const now = perfNow();
+      // the winter grade eases in/out over ~2s (applyDaylight reads it)
+      winterMix = THREE.MathUtils.damp(winterMix, winterOn ? 1 : 0, 1.4, dt);
       if (daylightTimer > 1) {
         daylightTimer = 0;
         currentHour = applyDaylight().hour;
@@ -3247,6 +3396,35 @@ export function createScene(canvas: HTMLCanvasElement, events: SceneEvents): Sce
             if (y < meta.minY) y = meta.maxY;
             arr[i * 3 + 1] = y;
             const drift = Math.sin(t * 0.8 + i * 1.7) * 0.07;
+            if (meta.driftAxis === "x") arr[i * 3] = meta.base[i * 3]! + drift;
+            else arr[i * 3 + 2] = meta.base[i * 3 + 2]! + drift;
+          }
+          attr.needsUpdate = true;
+        }
+      }
+      /* Winter overlay: star lanterns and candle flames breathe warm
+         (slower and steadier than the Christmas twinkle — candlelight,
+         not fairy lights) and the star flakes drift down */
+      if (winterOn) {
+        const decor = rooms[viewRoom].winter;
+        const base = 0.45 + nightFactor * 1.3 + winterMix * 0.25;
+        for (const m of decor.twinkles) {
+          const phase = typeof m.userData.twinklePhase === "number" ? m.userData.twinklePhase : 0;
+          m.emissiveIntensity = base * (0.86 + 0.14 * Math.sin(t * 2.2 + phase));
+        }
+        for (const points of decor.snow) {
+          const meta = points.userData.snow as {
+            base: Float32Array; speeds: Float32Array;
+            minY: number; maxY: number; driftAxis: "x" | "z";
+          };
+          const attr = points.geometry.getAttribute("position") as THREE.BufferAttribute;
+          const arr = attr.array as Float32Array;
+          for (let i = 0; i < meta.speeds.length; i++) {
+            let y = arr[i * 3 + 1]! - meta.speeds[i]! * dt;
+            if (y < meta.minY) y = meta.maxY;
+            arr[i * 3 + 1] = y;
+            // star flakes swing a little wider as they fall
+            const drift = Math.sin(t * 0.6 + i * 1.9) * 0.11;
             if (meta.driftAxis === "x") arr[i * 3] = meta.base[i * 3]! + drift;
             else arr[i * 3 + 2] = meta.base[i * 3 + 2]! + drift;
           }
@@ -3302,10 +3480,26 @@ export function createScene(canvas: HTMLCanvasElement, events: SceneEvents): Sce
           );
           walkTo(dest);
         } else if (Math.random() < 0.4) {
-          const lines = isNight ? LINES.night : statsHint === "hungry" ? LINES.hungry : statsHint === "tired" ? LINES.tired : LINES.idle;
+          const lines = winterOn && Math.random() < 0.55
+            ? LINES.winter
+            : isNight ? LINES.night : statsHint === "hungry" ? LINES.hungry : statsHint === "tired" ? LINES.tired : LINES.idle;
           events.onSay(pick(lines));
           idleSince = now - 4; // don't spam lines
         }
+      }
+
+      /* winter moment: now and then she just stops and watches the
+         snow fall past the window (diary via the server, which keeps
+         its own slower cooldown; the scene asks at most every ~5 min) */
+      if (
+        winterOn && !editor && !charDrag && !activity &&
+        effectiveMode() === "idle" && state === "idle" &&
+        charRoom !== "yard" && now >= winterWatchNextAt &&
+        Math.random() < dt * 0.01
+      ) {
+        winterWatchNextAt = now + 300;
+        events.onSay(pick(LINES.winter));
+        events.onWinterEvent("snowWatch");
       }
 
       /* real-model animation driver: the GLB plays its own clips mapped
@@ -3731,9 +3925,10 @@ export function createScene(canvas: HTMLCanvasElement, events: SceneEvents): Sce
       /* pet follow / stay — the pet tracks her actual room, never the
          viewed room; in stay mode it remains in its own room */
       if (petKind) {
-        if (petMode === "follow" && petRoom !== charRoom && !activity?.freezePet && !petTrip) {
+        if (petMode === "follow" && petRoom !== charRoom && !activity?.freezePet && !petTrip && !petDrag) {
           // it trots through the doorway after her and walks in
           petRoom = charRoom;
+          petHoldPos = null;
           const doorFree = resolveFreePoint(
             charRoom, layouts[charRoom],
             doorway(charRoom).add(new THREE.Vector3(0.45, 0, -0.35)), petRadius(),
@@ -3767,12 +3962,16 @@ export function createScene(canvas: HTMLCanvasElement, events: SceneEvents): Sce
           emitLocation();
         }
         let dest: THREE.Vector3;
-        if (petTrip) {
+        if (petDrag) {
+          dest = petPos.clone(); // carried: it stays in the user's hand
+        } else if (petTrip) {
           dest = petTrip.at.clone();
         } else if (activity?.freezePet && !(petPlayAt && now < petPlayUntil)) {
           dest = petPos.clone(); // she is coming to it; it waits for her
         } else if (petPlayAt && now < petPlayUntil && petRoom === "yard") {
           dest = petPlayAt.clone(); // youth+: fetch the ball
+        } else if (petHoldPos && now < petHoldUntil) {
+          dest = petHoldPos.clone(); // the user put it here; it stays a while
         } else if (petStage === "juvenile" && petRoom === "yard" && (state === "sleep" || isNight)) {
           dest = new THREE.Vector3(-3.85, 0, -0.8); // naps by its nest
         } else if (
@@ -3792,7 +3991,7 @@ export function createScene(canvas: HTMLCanvasElement, events: SceneEvents): Sce
         }
         // the pet respects the same collision volumes: its destination
         // resolves beside furniture and it routes around footprints
-        if (!activity?.freezePet) {
+        if (!activity?.freezePet && !petDrag) {
           const free = resolveFreePoint(petRoom, layouts[petRoom], dest, petRadius());
           dest = new THREE.Vector3(free.x, 0, free.z);
         }
@@ -3837,6 +4036,29 @@ export function createScene(canvas: HTMLCanvasElement, events: SceneEvents): Sce
             }
           }
         }
+        // now and then it just feels good to be alive: a small
+        // unprompted hop, a couple of times an hour at most
+        if (!moving && !petTrip && !petDrag && now >= petJumpUntil && Math.random() < dt * 0.008) {
+          petJumpUntil = now + 0.85;
+        }
+        // winter: snow on the ground is an invitation — now and then
+        // the pet romps in it for a few seconds, bouncing and spinning
+        // (the diary hears about it through onWinterEvent; the server
+        // cooldown keeps it occasional). Fish in its bowl watches.
+        if (winterOn && petKind === "baize" && petRoom === "yard" && !petTrip && !petDrag) {
+          if (now < petRompUntil) {
+            if (now >= petJumpUntil) petJumpUntil = now + 0.55; // keep bouncing
+          } else if (!moving && now >= petRompNextAt && Math.random() < dt * 0.012) {
+            petRompUntil = now + 2.6;
+            petRompNextAt = now + 240;
+            petJumpUntil = now + 0.55;
+            events.onWinterEvent("petSnowPlay");
+          }
+        }
+        // carried lift: while the user holds the pet it hovers a
+        // little above the floor, like her; the lift eases back down
+        // once it is put down
+        petLiftY = THREE.MathUtils.damp(petLiftY, petDrag ? 0.3 : 0, 14, dt);
         const model = petModels[petKind];
         if (model) {
           pets.baize.group.visible = false;
@@ -3849,7 +4071,7 @@ export function createScene(canvas: HTMLCanvasElement, events: SceneEvents): Sce
           }
           const jumpY = now < petJumpUntil ? Math.abs(Math.sin((petJumpUntil - now) * 6)) * 0.22 : 0;
           model.group.scale.setScalar(petScale());
-          model.group.position.set(petPos.x, jumpY, petPos.z);
+          model.group.position.set(petPos.x, jumpY + petLiftY, petPos.z);
           if (now < petJumpUntil) model.group.rotation.y += dt * 5;
           model.play(
             petKind === "baize"
@@ -3871,7 +4093,7 @@ export function createScene(canvas: HTMLCanvasElement, events: SceneEvents): Sce
           }
           pet.group.scale.setScalar(petScale());
           const jumpY2 = now < petJumpUntil ? Math.abs(Math.sin((petJumpUntil - now) * 6)) * 0.22 : 0;
-          pet.group.position.set(petPos.x, jumpY2 + (petKind === "fish" ? Math.sin(t * 2.4) * 0.02 : Math.abs(Math.sin(t * 6)) * (d > 0.1 ? 0.05 : 0.015)), petPos.z);
+          pet.group.position.set(petPos.x, jumpY2 + petLiftY + (petKind === "fish" ? Math.sin(t * 2.4) * 0.02 : Math.abs(Math.sin(t * 6)) * (d > 0.1 ? 0.05 : 0.015)), petPos.z);
           if (pet.tail) pet.tail.rotation.y = Math.sin(t * 3.4) * 0.4;
           if (pet.fish) {
             pet.fish.rotation.y = Math.sin(t * 1.7) * 0.7;
@@ -3934,7 +4156,7 @@ export function createScene(canvas: HTMLCanvasElement, events: SceneEvents): Sce
          the room it actually is; switching the view never moves it. */
       {
         const catHere = catRoom === viewRoom;
-        const frozen = !!activity?.freezeCat || (editor && catRoom === viewRoom);
+        const frozen = !!activity?.freezeCat || (editor && catRoom === viewRoom) || catDrag;
         if (now < catEatUntil) {
           catMode = "eat";
           catTarget = null;
@@ -3961,6 +4183,7 @@ export function createScene(canvas: HTMLCanvasElement, events: SceneEvents): Sce
           catDest = catTarget;
         }
         let catMoving = false;
+        const catZooming = now < catZoomUntil;
         if (catDest) {
           const exempt = catMode === "sleep" ? catNestUid : null;
           if (!exempt) {
@@ -4004,7 +4227,7 @@ export function createScene(canvas: HTMLCanvasElement, events: SceneEvents): Sce
             if (d > 0.03) {
               catMoving = true;
               catFacing = dampAngle(catFacing, Math.atan2(to.x, to.z), 7, dt);
-              const speed = catMode === "follow" && state === "walk" ? 1.35 : 0.82;
+              const speed = catZooming ? 2.3 : catMode === "follow" && state === "walk" ? 1.35 : 0.82;
               const proposed = catPos.clone().add(
                 to.clone().normalize().multiplyScalar(Math.min(d, speed * dt)),
               );
@@ -4028,7 +4251,7 @@ export function createScene(canvas: HTMLCanvasElement, events: SceneEvents): Sce
         const sleeping = catMode === "sleep" && !catTarget;
         const sitting = catMode === "sit" || catMode === "groom";
         const purring = now < catPurrUntil;
-        const bodyPitch = sleeping ? 0.12 : sitting ? -0.42 : catMode === "stretch" ? 0.3 : catMode === "eat" ? 0.14 : 0;
+        const bodyPitch = catDrag ? -0.12 : sleeping ? 0.12 : sitting ? -0.42 : catMode === "stretch" ? 0.3 : catMode === "eat" ? 0.14 : 0;
         const bodyY = sleeping ? -0.1 : sitting ? 0.05 : 0;
         const headPitch = sleeping ? 0.62 : catMode === "eat" ? 0.72 + Math.sin(t * 6) * 0.09
           : catMode === "groom" ? 0.5 + Math.sin(t * 3.2) * 0.16
@@ -4050,7 +4273,8 @@ export function createScene(canvas: HTMLCanvasElement, events: SceneEvents): Sce
         // legs: swing while walking, fold away to sleep, one up to groom
         cat.legs.forEach((leg, i) => {
           let targetRot = 0;
-          if (catMoving) targetRot = Math.sin(t * 7 + (i === 0 || i === 3 ? 0 : Math.PI)) * 0.55;
+          if (catDrag) targetRot = 0.18 + Math.sin(t * 3 + i * 1.7) * 0.14; // legs dangle while carried
+          else if (catMoving) targetRot = Math.sin(t * (catZooming ? 13 : 7) + (i === 0 || i === 3 ? 0 : Math.PI)) * 0.55;
           else if (sleeping) targetRot = -1.35;
           else if (catMode === "groom" && i === 1) targetRot = -1.7 + Math.sin(t * 3.2) * 0.35;
           else if (catMode === "stretch" && i < 2) targetRot = -0.95;
@@ -4079,7 +4303,8 @@ export function createScene(canvas: HTMLCanvasElement, events: SceneEvents): Sce
           eye.scale.y = THREE.MathUtils.damp(eye.scale.y, eyeScale * 1.1, 16, dt);
         }
         cat.group.visible = catHere;
-        cat.group.position.copy(catPos);
+        catLiftY = THREE.MathUtils.damp(catLiftY, catDrag ? 0.3 : 0, 14, dt);
+        cat.group.position.set(catPos.x, catLiftY, catPos.z);
         cat.group.rotation.y = catFacing;
         catHitMesh.visible = catHere;
         catHitMesh.position.set(catPos.x, 0.4, catPos.z);
@@ -4190,7 +4415,10 @@ export function createScene(canvas: HTMLCanvasElement, events: SceneEvents): Sce
   //              pinch to zoom, two-finger twist rotates the selection
   //              in 15° steps; invalid drops revert with a reason.
   //   play     — tap her to pat, drag her to carry (drop resolves beside
-  //              furniture), tap/long-press furniture for its interaction
+  //              furniture); the pet and 大橘 work the same way (tap to
+  //              pat, drag to carry — the pet stays where it is put for
+  //              a while, the cat resumes its routine from there),
+  //              tap/long-press furniture for its interaction
   //              menu, tap floor to walk there, drag floor to pan.
 
   const raycaster = new THREE.Raycaster();
@@ -4210,6 +4438,8 @@ export function createScene(canvas: HTMLCanvasElement, events: SceneEvents): Sce
   let petCandidate = false; // pointer went down on the pet
   let catCandidate = false; // pointer went down on 大橘
   let charGrabOffset = new THREE.Vector3();
+  let petGrabOffset = new THREE.Vector3();
+  let catGrabOffset = new THREE.Vector3();
   let panStart: { x: number; y: number; panX: number; panZ: number } | null = null;
   let panning = false;
   let downTarget: InteractTarget | null = null;
@@ -4292,6 +4522,37 @@ export function createScene(canvas: HTMLCanvasElement, events: SceneEvents): Sce
       }
     }
     return null;
+  }
+
+  /**
+   * Put the carried pet down — beside the furniture, never inside it —
+   * and let it stay where it was put for a while before its routine
+   * (following her / its home spot / a feeder trip) takes over again.
+   */
+  function dropPet() {
+    const free = resolveFreePoint(petRoom, layouts[petRoom], petPos, petRadius());
+    petPos.set(free.x, 0, free.z);
+    petHoldPos = petPos.clone();
+    petHoldUntil = perfNow() + 90;
+    petJumpUntil = perfNow() + 0.9; // a happy hop on landing
+    spawnHearts(petPos.clone().add(new THREE.Vector3(0, 0.9, 0)), 3);
+    emitLocation();
+  }
+
+  /**
+   * Put 大橘 down — beside the furniture (its nest stays a legal
+   * landing spot); it sits there purring a moment, then resumes its
+   * own routine from the new spot.
+   */
+  function dropCat() {
+    const free = resolveFreePoint(catRoom, layouts[catRoom], catPos, CAT_RADIUS, catNestUid);
+    catPos.set(free.x, 0, free.z);
+    catMode = "sit";
+    catTarget = null;
+    catUntil = perfNow() + 10 + Math.random() * 8;
+    catPurrUntil = perfNow() + 4;
+    spawnHearts(catPos.clone().add(new THREE.Vector3(0, 0.85, 0)), 3);
+    emitLocation();
   }
 
   function noticeInvalid(reason: string | null) {
@@ -4401,6 +4662,14 @@ export function createScene(canvas: HTMLCanvasElement, events: SceneEvents): Sce
         pos.set(free.x, 0, free.z);
         emitLocation();
       }
+      if (petDrag) {
+        petDrag = false;
+        dropPet();
+      }
+      if (catDrag) {
+        catDrag = false;
+        dropCat();
+      }
       panStart = null;
       panning = false;
       downTarget = null;
@@ -4444,6 +4713,8 @@ export function createScene(canvas: HTMLCanvasElement, events: SceneEvents): Sce
       setNdc(e);
       if (raycaster.intersectObject(petHitMesh, false).length) {
         petCandidate = true;
+        const p = floorPoint(e);
+        if (p) petGrabOffset.set(petPos.x - p.x, 0, petPos.z - p.z);
         return;
       }
     }
@@ -4451,6 +4722,8 @@ export function createScene(canvas: HTMLCanvasElement, events: SceneEvents): Sce
       setNdc(e);
       if (raycaster.intersectObject(catHitMesh, false).length) {
         catCandidate = true;
+        const p = floorPoint(e);
+        if (p) catGrabOffset.set(catPos.x - p.x, 0, catPos.z - p.z);
         return;
       }
     }
@@ -4526,6 +4799,65 @@ export function createScene(canvas: HTMLCanvasElement, events: SceneEvents): Sce
           THREE.MathUtils.clamp(p.z + charGrabOffset.z, -WALK_HALF, WALK_HALF),
         );
         facing = 0.8;
+      }
+      return;
+    }
+    // pressing on the pet and moving past the threshold picks it up,
+    // exactly like carrying her; a short press stays a tap (pat)
+    if (petCandidate && !petDrag && Math.hypot(e.clientX - downAt.x, e.clientY - downAt.y) > 10) {
+      petDrag = true;
+      // interrupt whatever it was up to: a feeder trip (hide a portion
+      // already served), a game of fetch, or her coming to care for it
+      if (petTrip) {
+        if (petTrip.phase === "eat") {
+          const feederNow = findFeeder();
+          if (feederNow) {
+            const root = rooms[feederNow.room].furniture.children.find((c) => c.userData.uid === feederNow.item.uid);
+            const portion = root?.getObjectByName("feeder-bowl-food");
+            if (portion) portion.visible = false;
+          }
+        }
+        petTrip = null;
+      }
+      petPlayAt = null;
+      petWaypoints = [];
+      petHoldPos = null;
+      if (activity?.freezePet) cancelActivity();
+      const p = floorPoint(e);
+      if (p) petGrabOffset.set(petPos.x - p.x, 0, petPos.z - p.z);
+    }
+    if (petDrag) {
+      const p = floorPoint(e);
+      if (p) {
+        petPos.set(
+          THREE.MathUtils.clamp(p.x + petGrabOffset.x, -WALK_HALF, WALK_HALF),
+          0,
+          THREE.MathUtils.clamp(p.z + petGrabOffset.z, -WALK_HALF, WALK_HALF),
+        );
+      }
+      return;
+    }
+    // same carry gesture for 大橘: moving past the threshold picks it
+    // up (waking it if it was asleep); a short press stays a tap
+    if (catCandidate && !catDrag && Math.hypot(e.clientX - downAt.x, e.clientY - downAt.y) > 10) {
+      catDrag = true;
+      catEatUntil = 0;
+      catTarget = null;
+      catWaypoints = [];
+      if (activity?.freezeCat) cancelActivity();
+      if (catMode === "sleep" || catMode === "eat") catMode = "sit";
+      catUntil = perfNow() + 30;
+      const p = floorPoint(e);
+      if (p) catGrabOffset.set(catPos.x - p.x, 0, catPos.z - p.z);
+    }
+    if (catDrag) {
+      const p = floorPoint(e);
+      if (p) {
+        catPos.set(
+          THREE.MathUtils.clamp(p.x + catGrabOffset.x, -WALK_HALF, WALK_HALF),
+          0,
+          THREE.MathUtils.clamp(p.z + catGrabOffset.z, -WALK_HALF, WALK_HALF),
+        );
       }
       return;
     }
@@ -4609,6 +4941,20 @@ export function createScene(canvas: HTMLCanvasElement, events: SceneEvents): Sce
       lastRoutine = perfNow();
       userHold(25);
       emitLocation();
+      return;
+    }
+    if (petDrag) {
+      // put the pet down — beside the furniture, never inside it;
+      // it stays where it was put for a while (see dropPet)
+      petDrag = false;
+      petCandidate = false;
+      dropPet();
+      return;
+    }
+    if (catDrag) {
+      catDrag = false;
+      catCandidate = false;
+      dropCat();
       return;
     }
     charCandidate = false;
@@ -4752,6 +5098,7 @@ export function createScene(canvas: HTMLCanvasElement, events: SceneEvents): Sce
     setRoom,
     setLayout,
     setChristmasDecor,
+    setWinterTheme,
     setEditor(on: boolean) {
       editor = on;
       // furnishing the viewed room only pauses her if she is in it;

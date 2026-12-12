@@ -126,6 +126,7 @@ export interface AutonomyState {
   lastManualPetFeedAt: number | null;
   lastPetPatAt: number | null;
   lastPetAccompanyExpAt: number | null;
+  lastWinterEventAt: number | null; // epoch ms of the last recorded winter seasonal moment
 }
 
 export type OutfitId = "daily" | "christmas" | "pajama" | "swim";
@@ -153,7 +154,7 @@ export interface WorldData {
    */
   devices: Record<string, boolean>;
   /** Seasonal Christmas decorations; on by default, user-toggleable. */
-  settings: { christmasDecor: boolean };
+  settings: { christmasDecor: boolean; winterTheme: boolean };
   /** Kun's sticky notes on the living-room message board, newest last. */
   notes: StickyNote[];
   /** Chosen outfit; sleeping temporarily overrides it with pajamas. */
@@ -186,6 +187,42 @@ export const IDLE_TASK_COOLDOWN_MS = 3 * 60 * 1000;
 /** Minimum gap between two diary-recorded furniture interactions. */
 export const FURNITURE_COOLDOWN_MS = 30 * 1000;
 
+/* ------------------------- winter seasonal moments ------------------------- */
+
+/**
+ * While the winter theme is on, the world occasionally produces a small
+ * seasonal moment: 白泽 romping in the yard snow, or 傻妞 pausing to
+ * watch the snowfall in the warm lamplight. The scene notices them;
+ * the server records at most one every WINTER_EVENT_COOLDOWN_MS so the
+ * diary stays a diary, not a log. Purely additive flavour — no layout,
+ * stat history or pet state depends on it, and with the theme off
+ * nothing is ever recorded.
+ */
+export type WinterEventId = "petSnowPlay" | "snowWatch";
+export const WINTER_EVENT_COOLDOWN_MS = 12 * 60 * 1000;
+
+export const WINTER_EVENTS: Record<
+  WinterEventId,
+  { diary: string[]; mood: number; energy: number; petBond: number; petExp: number }
+> = {
+  petSnowPlay: {
+    diary: [
+      "{pet}在院子的雪地里撒起欢来，一头扎进雪堆，只露出个尾巴尖。",
+      "雪下大了，{pet}在院子里扑雪玩，扑了个空，自己先愣了一下。",
+      "{pet}踩着雪咯吱咯吱地跑，跑累了就趴在雪地上喘气，呼出的气都是白的。",
+    ],
+    mood: 3, energy: 0, petBond: 2, petExp: 4,
+  },
+  snowWatch: {
+    diary: [
+      "傻妞站在窗边看雪，玻璃上结了星星一样的霜花，屋里的灯把她影子映得暖暖的。",
+      "雪落得很安静，傻妞捧着手看了一会儿，呵出的气在窗玻璃上开了朵小花。",
+      "冬夜里屋子格外暖，傻妞望着窗外的星纹雪花，发了好一会儿呆。",
+    ],
+    mood: 3, energy: 1, petBond: 0, petExp: 0,
+  },
+};
+
 /** 大橘: below this satiety 傻妞 walks over and feeds it herself. */
 export const CAT_CARE_THRESHOLD = 35;
 /** Cat satiety decay per minute (a full belly lasts most of a day). */
@@ -213,26 +250,37 @@ export type FurnitureActionKind =
   | "organize" | "rummage" | "lampOn" | "lampOff" | "tvOn" | "tvOff"
   | "fridge" | "wash";
 
+/**
+ * Diary entries carry a few ways of writing the same moment and one is
+ * picked at random each time, so the journal reads like a diary and
+ * not like a log template repeating itself.
+ */
+export function diaryLine(diary: string | string[]): string {
+  return Array.isArray(diary)
+    ? diary[Math.floor(Math.random() * diary.length)]!
+    : diary;
+}
+
 /** Diary line + small stat effects when Kun taps furniture and she uses it. */
 export const FURNITURE_ACTIONS: Record<
   FurnitureActionKind,
-  { diary: string; mood: number; satiety: number; energy: number; bond: number }
+  { diary: string | string[]; mood: number; satiety: number; energy: number; bond: number }
 > = {
-  sit: { diary: "傻妞找了个舒服的位置坐下，晃着脚发了会儿呆。", mood: 3, satiety: 0, energy: 2, bond: 0 },
-  lie: { diary: "傻妞躺下来伸了个大大的懒腰，舒服得眯起眼睛。", mood: 4, satiety: 0, energy: 5, bond: 0 },
-  work: { diary: "傻妞坐到电脑桌前，认真忙了一小会儿。", mood: 1, satiety: 0, energy: -2, bond: 1 },
-  read: { diary: "傻妞从书架上挑了本书，靠在旁边慢慢翻看。", mood: 3, satiety: 0, energy: 1, bond: 0 },
-  tea: { diary: "傻妞在桌边坐下，捧着热茶小口小口地喝。", mood: 4, satiety: 3, energy: 1, bond: 0 },
-  water: { diary: "傻妞提着小水壶，给盆栽浇了水，叶子都亮起来了。", mood: 2, satiety: 0, energy: -1, bond: 1 },
-  watch: { diary: "傻妞打开电视，抱着膝盖看得津津有味。", mood: 5, satiety: 0, energy: 2, bond: 0 },
-  organize: { diary: "傻妞打开衣柜，把衣服一件件叠得整整齐齐。", mood: 2, satiety: 0, energy: -1, bond: 1 },
-  rummage: { diary: "傻妞在收纳箱里翻了翻，像在找什么小宝贝。", mood: 3, satiety: 0, energy: 0, bond: 0 },
-  lampOn: { diary: "傻妞把灯打开，屋子里一下子暖和起来。", mood: 1, satiety: 0, energy: 0, bond: 0 },
-  lampOff: { diary: "傻妞把灯关掉，屋子里安静下来。", mood: 1, satiety: 0, energy: 1, bond: 0 },
-  tvOn: { diary: "傻妞打开了电视，屏幕亮了起来。", mood: 2, satiety: 0, energy: 0, bond: 0 },
-  tvOff: { diary: "傻妞关掉电视，伸了个懒腰。", mood: 1, satiety: 0, energy: 1, bond: 0 },
-  fridge: { diary: "傻妞打开冰箱看了看，凉气扑出来，她把食材摆得整整齐齐。", mood: 2, satiety: 0, energy: 0, bond: 0 },
-  wash: { diary: "傻妞在水槽边洗了洗手和杯子，水声哗啦啦的。", mood: 2, satiety: 0, energy: -1, bond: 1 },
+  sit: { diary: ["傻妞找了个舒服的位置坐下，晃着脚发了会儿呆。", "傻妞坐下来歇了歇，望着窗外放空了一小会儿。"], mood: 3, satiety: 0, energy: 2, bond: 0 },
+  lie: { diary: ["傻妞躺下来伸了个大大的懒腰，舒服得眯起眼睛。", "傻妞往后一躺，四肢摊开，赖着不想起来。"], mood: 4, satiety: 0, energy: 5, bond: 0 },
+  work: { diary: ["傻妞坐到电脑桌前，认真忙了一小会儿。", "傻妞在电脑桌前敲敲打打，忙完还伸了个懒腰。"], mood: 1, satiety: 0, energy: -2, bond: 1 },
+  read: { diary: ["傻妞从书架上挑了本书，靠在旁边慢慢翻看。", "傻妞抽了本书窝着看，看到有意思的地方还笑出声。"], mood: 3, satiety: 0, energy: 1, bond: 0 },
+  tea: { diary: ["傻妞在桌边坐下，捧着热茶小口小口地喝。", "傻妞泡了杯热茶，吹了吹热气，慢慢喝完。"], mood: 4, satiety: 3, energy: 1, bond: 0 },
+  water: { diary: ["傻妞提着小水壶，给盆栽浇了水，叶子都亮起来了。", "傻妞挨个给盆栽浇了水，还顺手擦了擦叶子上的灰。"], mood: 2, satiety: 0, energy: -1, bond: 1 },
+  watch: { diary: ["傻妞打开电视，抱着膝盖看得津津有味。", "傻妞窝着看了会儿电视，跟着剧情一会儿笑一会儿叹气。"], mood: 5, satiety: 0, energy: 2, bond: 0 },
+  organize: { diary: ["傻妞打开衣柜，把衣服一件件叠得整整齐齐。", "傻妞心血来潮整理了衣柜，叠完还满意地点点头。"], mood: 2, satiety: 0, energy: -1, bond: 1 },
+  rummage: { diary: ["傻妞在收纳箱里翻了翻，像在找什么小宝贝。", "傻妞蹲在收纳箱前翻了半天，翻出几件早就忘了的小东西。"], mood: 3, satiety: 0, energy: 0, bond: 0 },
+  lampOn: { diary: ["傻妞把灯打开，屋子里一下子暖和起来。", "天暗下来，傻妞顺手把灯打开了。"], mood: 1, satiety: 0, energy: 0, bond: 0 },
+  lampOff: { diary: ["傻妞把灯关掉，屋子里安静下来。", "傻妞关了灯，只留一点窗外的光。"], mood: 1, satiety: 0, energy: 1, bond: 0 },
+  tvOn: { diary: ["傻妞打开了电视，屏幕亮了起来。", "傻妞按开电视，调到一个热闹的频道。"], mood: 2, satiety: 0, energy: 0, bond: 0 },
+  tvOff: { diary: ["傻妞关掉电视，伸了个懒腰。", "傻妞关掉电视，揉了揉眼睛。"], mood: 1, satiety: 0, energy: 1, bond: 0 },
+  fridge: { diary: ["傻妞打开冰箱看了看，凉气扑出来，她把食材摆得整整齐齐。", "傻妞开冰箱门站了一会儿，像在盘算下一顿吃什么。"], mood: 2, satiety: 0, energy: 0, bond: 0 },
+  wash: { diary: ["傻妞在水槽边洗了洗手和杯子，水声哗啦啦的。", "傻妞把用过的杯子洗干净，倒扣在架子上晾着。"], mood: 2, satiety: 0, energy: -1, bond: 1 },
 };
 
 export type DishId = "riceball" | "cake" | "tea" | "gingerbread";
@@ -252,14 +300,14 @@ export const OUTFIT_NAMES: Record<OutfitId, string> = {
 /** Diary line + small stat effects for each autonomous idle task. */
 export const IDLE_TASKS: Record<
   IdleTaskId,
-  { diary: string; mood: number; energy: number; bond: number; petBond: number }
+  { diary: string | string[]; mood: number; energy: number; bond: number; petBond: number }
 > = {
-  read: { diary: "傻妞自己挑了本书，靠在书架边慢慢翻看。", mood: 3, energy: 1, bond: 0, petBond: 0 },
-  tea: { diary: "傻妞给自己泡了杯热茶，捧着杯子发了会儿呆。", mood: 4, energy: 2, bond: 0, petBond: 0 },
-  water: { diary: "傻妞提着小水壶，把家里的盆栽都浇了一遍。", mood: 2, energy: -1, bond: 1, petBond: 0 },
-  playPet: { diary: "傻妞蹲下来逗宠物玩了一会儿，笑得眼睛弯弯的。", mood: 5, energy: -1, bond: 1, petBond: 2 },
-  playCat: { diary: "傻妞蹲下来摸了摸大橘的下巴，大橘舒服得呼噜呼噜，尾巴尖轻轻晃。", mood: 5, energy: -1, bond: 1, petBond: 0 },
-  yard: { diary: "傻妞去院子里活动了活动，伸了个大大的懒腰。", mood: 4, energy: 2, bond: 0, petBond: 0 },
+  read: { diary: ["傻妞自己挑了本书，靠在书架边慢慢翻看。", "没什么事，傻妞翻开一本书慢慢看，脚尖一点一点的。", "傻妞把上次没看完的书接着看下去，书签还夹在那一页。"], mood: 3, energy: 1, bond: 0, petBond: 0 },
+  tea: { diary: ["傻妞给自己泡了杯热茶，捧着杯子发了会儿呆。", "傻妞泡了杯茶，站在窗边喝，顺便看看外面的天。", "水烧开了，傻妞给自己沏了杯茶，屋子里飘着淡淡的茶香。"], mood: 4, energy: 2, bond: 0, petBond: 0 },
+  water: { diary: ["傻妞提着小水壶，把家里的盆栽都浇了一遍。", "傻妞挨个摸了摸盆栽的土，干的就浇上水。", "浇花的时候有片叶子蹭到傻妞的脸，她笑着躲了一下。"], mood: 2, energy: -1, bond: 1, petBond: 0 },
+  playPet: { diary: ["傻妞蹲下来逗宠物玩了一会儿，笑得眼睛弯弯的。", "傻妞拿小玩具逗宠物，两个在地上滚成一团。", "宠物咬着玩具不撒口，傻妞跟它拔河，输了还不服气。"], mood: 5, energy: -1, bond: 1, petBond: 2 },
+  playCat: { diary: ["傻妞蹲下来摸了摸大橘的下巴，大橘舒服得呼噜呼噜，尾巴尖轻轻晃。", "大橘难得赏脸，让傻妞挠了半天下巴，最后翻出肚皮。", "傻妞学猫叫逗大橘，大橘抬头看了她一眼，又把头埋回爪子里。"], mood: 5, energy: -1, bond: 1, petBond: 0 },
+  yard: { diary: ["傻妞去院子里活动了活动，伸了个大大的懒腰。", "傻妞去院子里转了一圈，深呼吸了几下，风把头发吹得乱乱的。", "傻妞在院子里站了一会儿，看云慢慢飘过去。"], mood: 4, energy: 2, bond: 0, petBond: 0 },
 };
 
 export const FOODS: Record<
@@ -475,10 +523,10 @@ export function defaultWorld(now: number): WorldData {
       lastPetCareAt: null, lastIdleTaskAt: null, lastIdleTaskId: null,
       lastFurnitureAt: null, lastCookAt: null, lastNoteReadAt: null,
       lastSeenAt: null, lastManualPetFeedAt: null, lastPetPatAt: null,
-      lastPetAccompanyExpAt: null,
+      lastPetAccompanyExpAt: null, lastWinterEventAt: null,
     },
     devices: {},
-    settings: { christmasDecor: true },
+    settings: { christmasDecor: true, winterTheme: false },
     notes: [],
     outfit: "daily",
     feeder: { stock: 80, capacity: FEEDER_CAPACITY, lastDispensedAt: null, lastRefilledAt: null, totalDispensed: 0 },
@@ -581,6 +629,8 @@ export function normalizeWorld(raw: WorldData, now: number): WorldData {
       lastPetPatAt: typeof autonomy?.lastPetPatAt === "number" ? autonomy.lastPetPatAt : null,
       lastPetAccompanyExpAt:
         typeof autonomy?.lastPetAccompanyExpAt === "number" ? autonomy.lastPetAccompanyExpAt : null,
+      lastWinterEventAt:
+        typeof autonomy?.lastWinterEventAt === "number" ? autonomy.lastWinterEventAt : null,
     },
     feeder: {
       stock:
@@ -602,6 +652,10 @@ export function normalizeWorld(raw: WorldData, now: number): WorldData {
     settings: {
       christmasDecor:
         typeof raw.settings?.christmasDecor === "boolean" ? raw.settings.christmasDecor : true,
+      // the winter theme starts off for every existing save: turning it
+      // on is always Kun's explicit choice, never a default change
+      winterTheme:
+        typeof raw.settings?.winterTheme === "boolean" ? raw.settings.winterTheme : false,
     },
     notes: Array.isArray(raw.notes)
       ? raw.notes
@@ -706,7 +760,7 @@ export function applyElapsed(world: WorldData, now: number): ElapsedResult {
     autonomy: { ...world.autonomy },
     character: world.character,
     devices: world.devices ?? {},
-    settings: world.settings ?? { christmasDecor: true },
+    settings: world.settings ?? { christmasDecor: true, winterTheme: false },
     notes: world.notes ?? [],
     outfit: world.outfit ?? "daily",
     feeder: { ...(world.feeder ?? { stock: 80, capacity: FEEDER_CAPACITY, lastDispensedAt: null, lastRefilledAt: null, totalDispensed: 0 }) },

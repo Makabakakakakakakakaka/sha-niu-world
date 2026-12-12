@@ -337,6 +337,24 @@ export function App() {
     },
     onError: () => setNotice("圣诞装饰这次没切换成功，再试一次吧。"),
   });
+  const winterMut = useMutation({
+    mutationFn: (enabled: boolean) => api.setWinterTheme({ enabled }),
+    onSuccess: (res) => {
+      queryClient.setQueryData(["world"], res.world);
+      showBubble(
+        res.world.settings.winterTheme
+          ? "冬夜布置好啦，暖灯和星星雪都来了。"
+          : "冬日布置收起来啦，家里恢复平日的样子。",
+      );
+    },
+    onError: () => setNotice("冬日布置这次没切换成功，再试一次吧。"),
+  });
+  const winterEventMut = useMutation({
+    mutationFn: (kind: "petSnowPlay" | "snowWatch") => api.recordWinterEvent({ kind }),
+    onSuccess: (res) => queryClient.setQueryData(["world"], res.world),
+    // a missed seasonal note is not worth interrupting anyone for
+    onError: () => undefined,
+  });
   const furnitureMut = useMutation({
     mutationFn: (args: { kind: string; uid?: string }) =>
       api.interactFurniture(
@@ -526,6 +544,7 @@ export function App() {
     handle.setPetGrowth(w.pet.level, w.pet.stage);
     handle.setFeeder(w.feeder.stock, w.feeder.capacity);
     handle.setChristmasDecor(w.settings.christmasDecor);
+    handle.setWinterTheme(w.settings.winterTheme);
     handle.setDevices(w.devices);
     handle.setNotes(w.notes);
     handle.setOutfit(w.outfit);
@@ -567,6 +586,7 @@ export function App() {
         },
         onSay: (text) => showBubble(text),
         onIdleTask: (task) => idleTaskMut.mutate(task),
+        onWinterEvent: (kind) => winterEventMut.mutate(kind),
         onPetCare: () => petCareMut.mutate(),
         onPetTap: () => {
           setPanel("pet");
@@ -650,6 +670,7 @@ export function App() {
     sceneRef.current?.setPetGrowth(world.pet.level, world.pet.stage);
     sceneRef.current?.setFeeder(world.feeder.stock, world.feeder.capacity);
     sceneRef.current?.setChristmasDecor(world.settings.christmasDecor);
+    sceneRef.current?.setWinterTheme(world.settings.winterTheme);
     sceneRef.current?.setDevices(world.devices);
     sceneRef.current?.setNotes(world.notes);
     sceneRef.current?.setOutfit(world.outfit);
@@ -1537,6 +1558,33 @@ export function App() {
                     <span className="sr-only">{world?.settings.christmasDecor ? "已开启" : "已关闭"}</span>
                   </button>
                 </div>
+                <div className="mb-3 flex items-center gap-3 rounded-2xl border border-sky-200/20 bg-sky-400/10 px-3 py-2.5">
+                  <MoonStar size={20} className="shrink-0 text-[#e6c98f]" />
+                  <div className="min-w-0 flex-1">
+                    <p className="font-display text-[15px] leading-tight text-[#f0e3cb]">冬日布置</p>
+                    <p className="mt-0.5 text-[11px] leading-snug text-[#cdbfa5]">
+                      冬夜暖光、星纹飘雪和窗上的霜花，纸星星灯和蜡烛点亮四个房间；白泽会在院子雪地里撒欢，她也会停下来看看雪。关掉就恢复原来的样子，家具和摆设一点不动。
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={world?.settings.winterTheme ?? false}
+                    aria-label="冬日布置开关"
+                    disabled={!world || winterMut.isPending}
+                    className={`relative h-8 w-14 shrink-0 rounded-full transition-colors disabled:opacity-50 ${
+                      world?.settings.winterTheme ? "bg-[#4a6fa5]" : "bg-white/15"
+                    }`}
+                    onClick={() => winterMut.mutate(!(world?.settings.winterTheme ?? false))}
+                  >
+                    <span
+                      className={`absolute top-1 h-6 w-6 rounded-full bg-[#fdf6ea] shadow transition-all ${
+                        world?.settings.winterTheme ? "left-7" : "left-1"
+                      }`}
+                    />
+                    <span className="sr-only">{world?.settings.winterTheme ? "已开启" : "已关闭"}</span>
+                  </button>
+                </div>
                 <p>
                   这个小世界按开源项目 <span className="text-[#f0e3cb]">poxiao-12138/dafeiyu-room</span>（作者：破晓手记）实装：
                   一个用 Three.js 做的 2.5D 陪伴与世界搭建游戏——和傻妞住在一起，布置房间，去院子里练招。
@@ -1549,7 +1597,9 @@ export function App() {
                   制作东西时站在桌边、悬浮屏幕和星星围着转，等待时在房间里踱步看手机，完成事情时会跳起来比耶庆祝；
                   待机或状态过期时她就自己闲逛，随机看书、喝茶、浇花、逗宠物或去院子活动，并写进日记。
                   宠物饿了会自己去厨房的自动喂食器开饭，傻妞负责补粮；喂食器不在时她会中断手头的事亲自喂，关掉空间也会离线照顾，绝不会再饿着。
-                  白泽有成长系统：喂食、做饭分餐、陪玩、摸摸头、跟着串门都能长经验，从幼年长到少年、成年乃至神兽，个头和习性都会变，点它就能看等级和经验。家里还养了一只大橘：它自己在屋里串门、舔毛、回猫窝睡觉，饿了傻妞会添猫粮，点它可以摸摸下巴，猫窝能在布置里挪位置。
+                  白泽有成长系统：喂食、做饭分餐、陪玩、摸摸头、跟着串门都能长经验，从幼年长到少年、成年乃至神兽，个头和习性都会变，点它就能看等级和经验。家里还养了一只大橘：它自己在屋里串门、舔毛、回猫窝睡觉，偶尔还会没来由地满屋冲刺，饿了傻妞会添猫粮，点它可以摸摸下巴，猫窝能在布置里挪位置。
+                  白泽和大橘都能像她一样按住拖起来、抱到别处放下：白泽放下后会在那儿待上一阵子再回到自己的 routine，大橘会从新地方接着溜达；点一下仍然是摸摸。
+                  光线跟着真实时间和天气走：白天阴下来时阳光会变弱、变灰，薄云飘过屋里会暗一下，过一会儿又亮起来；她的小事也随时段变——早上多半先泡杯茶，晚上更爱窝着看书。打开上面的冬日布置，整个家会换上冬夜的样子：窗外是冷蓝的月光和星纹雪花，窗玻璃结霜，屋里的灯和纸星星灯却更暖了——那是冬夜暖光。冬日布置只是换一层光景，家具布局、她的数值和日记都原封不动，关掉开关就精确恢复。
                   你的拖拽和互动永远优先，她会先陪你，之后再回到当前状态。
                 </p>
                 <p className="mt-2">

@@ -3255,6 +3255,397 @@ export function buildChristmasDecor(room: "bedroom" | "living" | "kitchen" | "ya
   return { group, snow: kit.snow, twinkles: kit.twinkles };
 }
 
+/* ------------------------- Winter theme decorations ------------------------- */
+// A second seasonal overlay, independent of the Christmas one: winter
+// nights — star-pattern (星纹) snowflakes and window frost, warm paper
+// star lanterns and candles, deep snow drifts in the yard. One
+// toggleable group per room, exactly like the Christmas overlay, and
+// just as layout-free: everything hangs, sits on sills/architecture or
+// lies flat as walkable snow, so it adds no collision and switching it
+// off restores the rooms precisely. The scene drives the snowfall and
+// the warm twinkle; the winter-night lighting itself lives in
+// applyDaylight (scene.ts), keyed off the same toggle.
+
+export interface WinterDecor {
+  group: THREE.Group;
+  snow: THREE.Points[];
+  twinkles: THREE.MeshStandardMaterial[];
+}
+
+const WINTER = {
+  snow: 0xf2f6fc,
+  ice: 0xcfe0f2,
+  paper: 0xfdf3da,
+  warm: 0xffc98a,
+  flame: 0xffb45e,
+  candle: 0xf6ead2,
+  brass: 0xb08a4a,
+};
+
+/** Canvas sprite of a six-armed star snowflake — the 星纹 in the snow. */
+function starFlakeTexture(): THREE.CanvasTexture {
+  const c = document.createElement("canvas");
+  c.width = 64;
+  c.height = 64;
+  const g = c.getContext("2d")!;
+  g.clearRect(0, 0, 64, 64);
+  g.strokeStyle = "rgba(255,255,255,0.95)";
+  g.lineWidth = 3;
+  g.lineCap = "round";
+  const cx = 32;
+  const cy = 32;
+  for (let i = 0; i < 6; i++) {
+    const a = (i / 6) * Math.PI * 2 - Math.PI / 2;
+    const ex = cx + Math.cos(a) * 24;
+    const ey = cy + Math.sin(a) * 24;
+    g.beginPath();
+    g.moveTo(cx, cy);
+    g.lineTo(ex, ey);
+    g.stroke();
+    // two small barbs near the tip of each arm
+    for (const side of [-1, 1] as const) {
+      const ba = a + side * 0.62;
+      const bx = cx + Math.cos(a) * 15;
+      const by = cy + Math.sin(a) * 15;
+      g.beginPath();
+      g.moveTo(bx, by);
+      g.lineTo(bx + Math.cos(ba) * 9, by + Math.sin(ba) * 9);
+      g.stroke();
+    }
+    // a tiny star point at the tip
+    g.beginPath();
+    g.arc(ex, ey, 2.4, 0, Math.PI * 2);
+    g.fillStyle = "rgba(255,255,255,0.95)";
+    g.fill();
+  }
+  g.beginPath();
+  g.arc(cx, cy, 3.2, 0, Math.PI * 2);
+  g.fill();
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+
+/**
+ * Window frost: a mostly-clear pane whose corners grow crystalline
+ * star patterns, like breath freezing on glass. Drawn once on a
+ * canvas; the plane sits just inside the window, so it never touches
+ * the room's floor plan.
+ */
+function frostTexture(): THREE.CanvasTexture {
+  const c = document.createElement("canvas");
+  c.width = 256;
+  c.height = 224;
+  const g = c.getContext("2d")!;
+  g.clearRect(0, 0, 256, 224);
+  const rand = xmasRand(20261212);
+  const branch = (x: number, y: number, angle: number, len: number, depth: number) => {
+    if (depth <= 0 || len < 4) return;
+    const ex = x + Math.cos(angle) * len;
+    const ey = y + Math.sin(angle) * len;
+    g.strokeStyle = `rgba(235,244,255,${0.24 + depth * 0.09})`;
+    g.lineWidth = Math.max(1, depth * 0.8);
+    g.beginPath();
+    g.moveTo(x, y);
+    g.lineTo(ex, ey);
+    g.stroke();
+    branch(ex, ey, angle - 0.5 - rand() * 0.25, len * 0.68, depth - 1);
+    branch(ex, ey, angle + 0.5 + rand() * 0.25, len * 0.68, depth - 1);
+    if (rand() < 0.5) branch(ex, ey, angle, len * 0.55, depth - 1);
+  };
+  // crystals grow inward from all four corners + the bottom edge
+  branch(4, 220, -0.7, 66, 5);
+  branch(252, 220, Math.PI + 0.7, 66, 5);
+  branch(4, 4, 0.7, 52, 4);
+  branch(252, 4, Math.PI - 0.7, 52, 4);
+  branch(70, 222, -Math.PI / 2 + 0.25, 40, 4);
+  branch(186, 222, -Math.PI / 2 - 0.25, 40, 4);
+  // a soft milky bloom along the edges
+  const grad = g.createLinearGradient(0, 224, 0, 150);
+  grad.addColorStop(0, "rgba(226,238,252,0.35)");
+  grad.addColorStop(1, "rgba(226,238,252,0)");
+  g.fillStyle = grad;
+  g.fillRect(0, 150, 256, 74);
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+
+class WinterKit {
+  twinkles: THREE.MeshStandardMaterial[] = [];
+  snow: THREE.Points[] = [];
+  private phase = 0;
+  private flakeTex: THREE.CanvasTexture | null = null;
+  private frostTex: THREE.CanvasTexture | null = null;
+
+  private nextPhase(): number {
+    this.phase += 1.93;
+    return this.phase;
+  }
+
+  /** Falling star-flakes inside a box; the scene animates them with
+      the same snow metadata shape as the Christmas snowfall. */
+  starSnowfall(
+    parent: THREE.Object3D,
+    min: THREE.Vector3,
+    max: THREE.Vector3,
+    count: number,
+    driftAxis: "x" | "z",
+    size = 0.09,
+  ): void {
+    if (!this.flakeTex) this.flakeTex = starFlakeTexture();
+    const rand = xmasRand(count * 47 + Math.round(min.x * 13 + max.z * 11));
+    const pos = new Float32Array(count * 3);
+    const speeds = new Float32Array(count);
+    for (let i = 0; i < count; i++) {
+      pos[i * 3] = min.x + rand() * (max.x - min.x);
+      pos[i * 3 + 1] = min.y + rand() * (max.y - min.y);
+      pos[i * 3 + 2] = min.z + rand() * (max.z - min.z);
+      // star flakes are big and light: they fall slower than round snow
+      speeds[i] = 0.13 + rand() * 0.2;
+    }
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute("position", new THREE.BufferAttribute(pos, 3));
+    const mat = new THREE.PointsMaterial({
+      map: this.flakeTex, color: 0xffffff, size, transparent: true,
+      opacity: 0.95, depthWrite: false, alphaTest: 0.05, sizeAttenuation: true,
+    });
+    const points = new THREE.Points(geo, mat);
+    points.userData.snow = {
+      base: pos.slice(), speeds, minY: min.y, maxY: max.y, driftAxis,
+    };
+    points.frustumCulled = false;
+    parent.add(points);
+    this.snow.push(points);
+  }
+
+  /** Frost pane in the XY plane facing +z, centred at the point. */
+  frost(parent: THREE.Object3D, x: number, y: number, z: number, w: number, h: number, rotY = 0): void {
+    if (!this.frostTex) this.frostTex = frostTexture();
+    const mat = new THREE.MeshStandardMaterial({
+      map: this.frostTex, transparent: true, roughness: 0.4, metalness: 0,
+      opacity: 0.92, depthWrite: false, emissive: 0xaec6e8, emissiveIntensity: 0.06,
+    });
+    const pane = new THREE.Mesh(new THREE.PlaneGeometry(w, h), mat);
+    pane.position.set(x, y, z);
+    pane.rotation.y = rotY;
+    pane.castShadow = false;
+    pane.receiveShadow = false;
+    parent.add(pane);
+  }
+
+  /**
+   * A folded-paper star lantern hanging from a thin cord. The star is
+   * the flat five-point shape with real depth; its warm paper glows
+   * from inside (twinkle-tagged so the scene breathes it at night).
+   */
+  starLantern(parent: THREE.Object3D, x: number, y: number, z: number, r = 0.21): void {
+    const g = new THREE.Group();
+    g.position.set(x, 0, z);
+    parent.add(g);
+    // y is the star's centre height; the cord runs from its top point
+    // up to the ceiling line
+    const ceilY = 3.35;
+    const topOfStar = y + r * 1.02;
+    const cordLen = Math.max(0.06, ceilY - topOfStar);
+    const cord = cyl(g, 0.008, 0.008, cordLen, std(0x4a3b2c, 0.9), 0, topOfStar + cordLen / 2, 0, 6);
+    cord.castShadow = false;
+    const hangY = y;
+    const shape = new THREE.Shape();
+    for (let i = 0; i < 10; i++) {
+      const a = (i / 10) * Math.PI * 2 - Math.PI / 2;
+      const rr = i % 2 === 0 ? r : r * 0.52;
+      const px = Math.cos(a) * rr;
+      const py = Math.sin(a) * rr;
+      if (i === 0) shape.moveTo(px, py);
+      else shape.lineTo(px, py);
+    }
+    shape.closePath();
+    const mat = new THREE.MeshStandardMaterial({
+      color: WINTER.paper, roughness: 0.85,
+      emissive: WINTER.flame, emissiveIntensity: 0.85,
+    });
+    mat.userData.glow = true;
+    mat.userData.twinklePhase = this.nextPhase();
+    this.twinkles.push(mat);
+    const geo = new THREE.ExtrudeGeometry(shape, { depth: r * 0.5, bevelEnabled: true, bevelThickness: r * 0.12, bevelSize: r * 0.1, bevelSegments: 1 });
+    const star = new THREE.Mesh(geo, mat);
+    star.position.set(0, hangY, -r * 0.25);
+    star.castShadow = false;
+    g.add(star);
+    // a small brass cap where cord meets star
+    sph(g, 0.03, std(WINTER.brass, 0.4, 0.6), 0, hangY + r * 1.02, 0).castShadow = false;
+  }
+
+  /** A squat candle in a brass holder, flame tagged for the twinkle. */
+  candle(parent: THREE.Object3D, x: number, y: number, z: number, h = 0.16): void {
+    const g = new THREE.Group();
+    g.position.set(x, y, z);
+    parent.add(g);
+    cyl(g, 0.055, 0.07, 0.02, std(WINTER.brass, 0.35, 0.65), 0, 0.01, 0, 14).castShadow = false;
+    cyl(g, 0.032, 0.036, h, std(WINTER.candle, 0.6), 0, 0.02 + h / 2, 0, 12).castShadow = false;
+    const flameMat = new THREE.MeshStandardMaterial({
+      color: WINTER.warm, roughness: 0.4, emissive: WINTER.flame, emissiveIntensity: 1.1,
+    });
+    flameMat.userData.glow = true;
+    flameMat.userData.twinklePhase = this.nextPhase();
+    this.twinkles.push(flameMat);
+    const flame = sph(g, 0.02, flameMat, 0, 0.045 + h, 0, 0.75, 1.5, 0.75);
+    flame.castShadow = false;
+  }
+
+  /** A run of small warm bulbs on a sagging wire (winter's plain,
+      amber answer to the Christmas festoon — no colours, just warmth). */
+  warmString(parent: THREE.Object3D, from: THREE.Vector3, to: THREE.Vector3, sag = 0.14): void {
+    const n = Math.max(8, Math.round(from.distanceTo(to) * 3.4));
+    let prev: THREE.Vector3 | null = null;
+    for (let i = 0; i <= n; i++) {
+      const t = i / n;
+      const p = from.clone().lerp(to, t);
+      p.y -= Math.sin(t * Math.PI) * sag;
+      if (prev) {
+        const mid = prev.clone().lerp(p, 0.5);
+        const len = prev.distanceTo(p);
+        const wire = cyl(parent, 0.006, 0.006, len, std(0x3a3230, 0.9), mid.x, mid.y, mid.z, 5);
+        wire.lookAt(p.x, p.y, p.z);
+        wire.rotateX(Math.PI / 2);
+        wire.castShadow = false;
+      }
+      prev = p;
+      if (i > 0 && i < n) {
+        const m = new THREE.MeshStandardMaterial({
+          color: WINTER.warm, roughness: 0.35, emissive: WINTER.flame, emissiveIntensity: 0.95,
+        });
+        m.userData.glow = true;
+        m.userData.twinklePhase = this.nextPhase();
+        this.twinkles.push(m);
+        const b = sph(parent, 0.032, m, p.x, p.y - 0.05, p.z);
+        b.castShadow = false;
+      }
+    }
+  }
+
+  /** A soft snow drift: flattened, irregular, walkable like a rug. */
+  drift(parent: THREE.Object3D, x: number, z: number, r: number, seed: number): void {
+    const mat = new THREE.MeshStandardMaterial({ color: WINTER.snow, roughness: 1 });
+    const rand = xmasRand(seed);
+    const main = sph(parent, r, mat, x, 0.01, z, 1, 0.11 + rand() * 0.04, 0.8);
+    main.castShadow = false;
+    main.receiveShadow = true;
+    const sat = sph(parent, r * 0.55, mat, x + (rand() - 0.5) * r, 0.008, z + (rand() - 0.5) * r * 0.8, 1, 0.09, 0.85);
+    sat.castShadow = false;
+    sat.receiveShadow = true;
+  }
+
+  /** A short row of icicles hanging from a horizontal edge. */
+  icicles(parent: THREE.Object3D, x: number, y: number, z: number, len: number, alongX: boolean, seed: number): void {
+    const mat = new THREE.MeshStandardMaterial({
+      color: WINTER.ice, roughness: 0.18, metalness: 0.05, transparent: true, opacity: 0.82,
+    });
+    const rand = xmasRand(seed);
+    const n = Math.max(3, Math.round(len / 0.22));
+    for (let i = 0; i < n; i++) {
+      const off = -len / 2 + (i / (n - 1)) * len + (rand() - 0.5) * 0.08;
+      const h = 0.12 + rand() * 0.22;
+      const cone = new THREE.Mesh(new THREE.ConeGeometry(0.028 + rand() * 0.014, h, 7), mat);
+      cone.rotation.x = Math.PI;
+      cone.position.set(alongX ? x + off : x, y - h / 2, alongX ? z : z + off);
+      cone.castShadow = false;
+      parent.add(cone);
+    }
+  }
+}
+
+function buildBedroomWinter(kit: WinterKit): THREE.Group {
+  const g = new THREE.Group();
+  // star frost on the window + star flakes falling outside it
+  kit.frost(g, 2.6, 1.96, -4.9, 1.84, 1.64);
+  kit.starSnowfall(g, new THREE.Vector3(1.78, 1.2, -4.96), new THREE.Vector3(3.42, 2.7, -4.96), 70, "x", 0.075);
+  // a snowy sill with a candle standing in the cold light
+  box(g, 1.95, 0.05, 0.3, std(WINTER.snow, 1), 2.6, 1.16, -4.9).castShadow = false;
+  kit.candle(g, 1.95, 1.19, -4.88, 0.13);
+  // paper star lanterns: one by the window, one over the reading corner
+  kit.starLantern(g, 3.35, 2.95, -4.35, 0.2);
+  kit.starLantern(g, -3.55, 2.8, 1.0, 0.24);
+  // a warm string along the headboard wall, above the Christmas garland line
+  kit.warmString(g, new THREE.Vector3(-3.9, 3.22, -4.9), new THREE.Vector3(-0.5, 3.22, -4.9), 0.13);
+  return g;
+}
+
+function buildLivingWinter(kit: WinterKit): THREE.Group {
+  const g = new THREE.Group();
+  // frost + star snow at the left-wall window (plane turned to face in)
+  kit.frost(g, -4.9, 1.95, -1.4, 1.64, 1.54, Math.PI / 2);
+  kit.starSnowfall(g, new THREE.Vector3(-4.96, 1.18, -2.22), new THREE.Vector3(-4.96, 2.72, -0.58), 70, "z", 0.075);
+  box(g, 0.3, 0.05, 1.95, std(WINTER.snow, 1), -4.9, 1.16, -1.4).castShadow = false;
+  kit.candle(g, -4.88, 1.19, -0.85, 0.13);
+  // star lanterns over the sofa group and by the window
+  kit.starLantern(g, 0.6, 2.9, -1.6, 0.26);
+  kit.starLantern(g, -4.15, 2.75, -1.35, 0.19);
+  // warm string lights along the back wall
+  kit.warmString(g, new THREE.Vector3(-4.2, 3.24, -4.9), new THREE.Vector3(4.6, 3.24, -4.9), 0.15);
+  return g;
+}
+
+function buildKitchenWinter(kit: WinterKit): THREE.Group {
+  const g = new THREE.Group();
+  kit.frost(g, 0.25, 2.05, -4.9, 1.4, 1.2);
+  kit.starSnowfall(g, new THREE.Vector3(-0.45, 1.45, -4.96), new THREE.Vector3(0.95, 2.65, -4.96), 55, "x", 0.07);
+  box(g, 1.8, 0.05, 0.3, std(WINTER.snow, 1), 0.25, 1.4, -4.9).castShadow = false;
+  kit.candle(g, 0.78, 1.43, -4.88, 0.12);
+  // one star lantern over the dining table — dinner under a paper star
+  kit.starLantern(g, 2.75, 2.85, 0.85, 0.24);
+  kit.warmString(g, new THREE.Vector3(-4.6, 3.24, -4.9), new THREE.Vector3(-1.7, 3.24, -4.9), 0.12);
+  return g;
+}
+
+function buildYardWinter(kit: WinterKit): THREE.Group {
+  const g = new THREE.Group();
+  // deep drifts banked along the fences and around the tree — the yard
+  // reads as properly snowed-in, paths stay walkable (drifts are flat)
+  kit.drift(g, -3.4, -4.35, 1.5, 11);
+  kit.drift(g, -0.6, -4.5, 1.3, 23);
+  kit.drift(g, 2.2, -4.45, 1.4, 37);
+  kit.drift(g, 4.35, -3.2, 1.1, 41);
+  kit.drift(g, -4.45, 1.8, 1.2, 53);
+  kit.drift(g, -4.3, -1.6, 1.0, 67);
+  kit.drift(g, 0.9, 4.45, 1.3, 71);
+  kit.drift(g, -2.9, 4.3, 1.1, 83);
+  kit.drift(g, 4.5, 3.9, 0.9, 97);
+  kit.drift(g, -3.35, -3.3, 0.85, 103);
+  // icicles under the back fence rail and the tree's low branch line
+  kit.icicles(g, 0, 0.78, -4.92, 9.4, true, 7);
+  kit.icicles(g, -3.3, 2.6, -3.2, 1.6, true, 19);
+  // star lanterns in the tree + a warm string along the back fence
+  kit.starLantern(g, -3.15, 3.1, -3.0, 0.22);
+  kit.starLantern(g, -4.05, 2.85, -3.75, 0.17);
+  kit.warmString(g, new THREE.Vector3(-4.7, 1.32, -4.86), new THREE.Vector3(4.7, 1.32, -4.86), 0.13);
+  // a shelf of ice creeping over the pool's near edge + frosted rim
+  const iceMat = new THREE.MeshStandardMaterial({
+    color: WINTER.ice, roughness: 0.22, metalness: 0.05, transparent: true, opacity: 0.75,
+  });
+  const shelf = box(g, 3.1, 0.035, 0.72, iceMat, 2.8, 0.365, 1.78);
+  shelf.castShadow = false;
+  shelf.receiveShadow = true;
+  box(g, 3.34, 0.05, 0.2, std(WINTER.snow, 1), 2.8, 0.38, 1.36).castShadow = false;
+  // the whole yard under falling star flakes
+  kit.starSnowfall(g, new THREE.Vector3(-5, 0.1, -5), new THREE.Vector3(5, 5.4, 5), 380, "x", 0.1);
+  return g;
+}
+
+/** Build one room's winter overlay (toggleable group + animatables). */
+export function buildWinterDecor(room: "bedroom" | "living" | "kitchen" | "yard"): WinterDecor {
+  const kit = new WinterKit();
+  const group =
+    room === "living" ? buildLivingWinter(kit)
+    : room === "bedroom" ? buildBedroomWinter(kit)
+    : room === "kitchen" ? buildKitchenWinter(kit)
+    : buildYardWinter(kit);
+  group.name = `winter-${room}`;
+  group.visible = false;
+  return { group, snow: kit.snow, twinkles: kit.twinkles };
+}
+
 /** Small Santa hat, brim at local y=0 — for 傻妞 (and the snowman). */
 export function buildSantaHat(scale = 1): THREE.Group {
   const g = new THREE.Group();
